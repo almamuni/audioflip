@@ -16,8 +16,13 @@ from pycaw.constants import AudioDeviceState
 from pycaw.pycaw import AudioSession, AudioUtilities, IAudioSessionControl2
 
 # =====================================================
-# DPI AWARENESS (SHARP WINDOWS 11 RENDERING)
+# DPI AWARENESS & TASKBAR APP ID (SHARP WINDOWS 11 RENDERING)
 # =====================================================
+
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Mamun.AudioFlip.v3.1")
+except Exception:
+    pass
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -755,6 +760,104 @@ def _set_default_endpoint(device_id):
             _ole32.CoUninitialize()
 
 
+# =====================================================
+# WINDOWS 11 PER-APP AUDIO ROUTING (IAudioPolicyConfigFactory)
+# =====================================================
+
+try:
+    _combase = ctypes.WinDLL("combase.dll")
+    _combase.WindowsCreateString.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _combase.WindowsCreateString.restype = ctypes.c_long
+    _combase.WindowsDeleteString.argtypes = [ctypes.c_void_p]
+    _combase.WindowsDeleteString.restype = ctypes.c_long
+    _combase.WindowsGetStringRawBuffer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    _combase.WindowsGetStringRawBuffer.restype = ctypes.c_wchar_p
+    _combase.RoGetActivationFactory.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _combase.RoGetActivationFactory.restype = ctypes.c_long
+except Exception:
+    _combase = None
+
+_IID_IAudioPolicyConfigFactory_21H2 = _GUID.from_string("{AB3D4648-E242-459F-B02F-541C70306324}")
+_IID_IAudioPolicyConfigFactory_Legacy = _GUID.from_string("{2A59116D-6C4F-45E0-A74F-707E3FEF9258}")
+_MMDEV_AUDIO_RENDER_GUID = "{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+
+
+def _format_mmdev_interface_id(device_id):
+    if not device_id:
+        return ""
+    if device_id.startswith("\\\\?\\SWD#MMDEVAPI#"):
+        return device_id
+    return f"\\\\?\\SWD#MMDEVAPI#{device_id}#{_MMDEV_AUDIO_RENDER_GUID}"
+
+
+def _open_audio_policy_factory():
+    if _combase is None:
+        return None
+    h_class = ctypes.c_void_p()
+    cls_name = "Windows.Media.Internal.AudioPolicyConfig"
+    if _combase.WindowsCreateString(cls_name, len(cls_name), ctypes.byref(h_class)) != 0:
+        return None
+    factory = ctypes.c_void_p()
+    try:
+        for iid in (_IID_IAudioPolicyConfigFactory_21H2, _IID_IAudioPolicyConfigFactory_Legacy):
+            hr = _combase.RoGetActivationFactory(h_class, ctypes.byref(iid), ctypes.byref(factory))
+            if hr == 0 and factory.value:
+                return factory
+        return None
+    finally:
+        _combase.WindowsDeleteString(h_class)
+
+
+def _set_app_persisted_endpoint(pids, device_id=None):
+    """Route specific process ID(s) to a target audio endpoint without changing system default.
+    Pass device_id=None or '' to reset back to system default."""
+    if _combase is None or not pids:
+        return False
+    valid_pids = [int(p) for p in pids if p and int(p) > 0]
+    if not valid_pids:
+        return False
+
+    factory = _open_audio_policy_factory()
+    if not factory:
+        return False
+
+    h_dev = ctypes.c_void_p()
+    iface_id = _format_mmdev_interface_id(device_id) if device_id else ""
+    try:
+        if iface_id:
+            if _combase.WindowsCreateString(iface_id, len(iface_id), ctypes.byref(h_dev)) != 0:
+                return False
+        dev_arg = h_dev if iface_id else None
+        set_fn = _com_call(
+            factory, 25, ctypes.c_long, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
+        )
+        ok = False
+        for pid in valid_pids:
+            for role in (_EROLE_CONSOLE, _EROLE_MULTIMEDIA, _EROLE_COMMUNICATIONS):
+                try:
+                    hr = set_fn(pid, _EDATAFLOW_ERENDER, role, dev_arg)
+                    if hr == 0:
+                        ok = True
+                except Exception:
+                    continue
+        return ok
+    finally:
+        if h_dev.value:
+            _combase.WindowsDeleteString(h_dev)
+        _com_release(factory)
+
+
 def _find_device(devices, mode):
     if mode == "headphone":
         exact_names = ("headphones", "headset", "headset earphone")
@@ -862,25 +965,48 @@ def _friendly_app_name(proc_name):
 
 class AudioMixerCache:
     """
-    Maintains INDEPENDENT per-app volume & mute profiles for Speakers vs Headphones,
-    while keeping all open browsers/players visible and synced super fast.
+    Maintains INDEPENDENT per-app volume, mute, and sticky per-app output routing
+    (Speakers / Headphones / Muted-Cross) across all active render devices.
     """
 
     def __init__(self):
         self.master_ep = None
         self.device_name = "Default Output"
         self.active_mode = "speaker"
-        self.app_volumes = {}  # key -> [SimpleAudioVolume, ...] for CURRENT active device ONLY
+        self.device_ids = {"speaker": None, "headphone": None}
+        self.app_volumes = {}  # key -> [SimpleAudioVolume, ...] for effective device
+        self.app_handles = {}  # key -> {"speaker": [sav, ...], "headphone": [sav, ...]}
+        self.app_pids = {}     # key -> set of ints (PIDs)
         self._desired_state = {"speaker": {}, "headphone": {}}
+        # Sticky user-controlled per-app routing:
+        # key not in dict => auto-follow main device
+        # value in ("speaker", "headphone", "muted") => pinned by user until clicked again
+        self._app_route_override = {}
+        self._cycle_origin = {}      # key -> "speaker" or "headphone" (starting device when first clicked)
+        self._pre_mute_state = {}    # key -> {"route": "speaker"|"headphone", "volume": int}
+        self._applied_pid_route = {} # pid -> device_id string already applied
+
+    @staticmethod
+    def _classify_device_name(name):
+        lower = (name or "").lower()
+        if any(kw in lower for kw in ("headphone", "headset", "earphone", "earbud")):
+            return "headphone"
+        return "speaker"
 
     def _enumerate_render_sessions(self):
-        """Return (default_dev_sessions, other_dev_sessions) across active render endpoints."""
-        default_sessions = []
-        other_sessions = []
-        default_dev_id = None
+        """Return sessions grouped by device mode ('speaker' / 'headphone') and update device_ids."""
+        sessions_by_mode = {"speaker": [], "headphone": []}
+        dev_ids = {"speaker": None, "headphone": None}
+
+        # Use reliable COM device list for accurate Speaker/Headphone endpoint IDs
         try:
-            default_dev = AudioUtilities.GetSpeakers()
-            default_dev_id = getattr(default_dev, "id", None)
+            active_devs = _get_active_render_devices()
+            spk_dev = _find_device(active_devs, "speaker")
+            hp_dev = _find_device(active_devs, "headphone")
+            if spk_dev:
+                dev_ids["speaker"] = spk_dev["id"]
+            if hp_dev:
+                dev_ids["headphone"] = hp_dev["id"]
         except Exception:
             pass
 
@@ -907,7 +1033,17 @@ class AudioMixerCache:
                 render_devs = []
 
         for dev in render_devs:
-            is_default_dev = getattr(dev, "id", None) == default_dev_id
+            did = getattr(dev, "id", None)
+            fname = getattr(dev, "FriendlyName", "") or ""
+            if did and did == dev_ids["headphone"]:
+                dmode = "headphone"
+            elif did and did == dev_ids["speaker"]:
+                dmode = "speaker"
+            else:
+                dmode = self._classify_device_name(fname)
+                if dev_ids[dmode] is None and did:
+                    dev_ids[dmode] = did
+
             try:
                 mgr = dev.AudioSessionManager
                 if not mgr:
@@ -921,21 +1057,20 @@ class AudioMixerCache:
                             continue
                         ctl2 = ctl.QueryInterface(IAudioSessionControl2)
                         sess = AudioSession(ctl2)
-                        if is_default_dev:
-                            default_sessions.append(sess)
-                        else:
-                            other_sessions.append(sess)
+                        sessions_by_mode[dmode].append(sess)
                     except Exception:
                         continue
             except Exception:
                 continue
 
-        if not default_sessions and not other_sessions:
+        if not sessions_by_mode["speaker"] and not sessions_by_mode["headphone"]:
             try:
-                default_sessions = list(AudioUtilities.GetAllSessions())
+                sessions_by_mode[self.active_mode] = list(AudioUtilities.GetAllSessions())
             except Exception:
                 pass
-        return default_sessions, other_sessions
+
+        self.device_ids = dev_ids
+        return sessions_by_mode
 
     def _extract_session_meta(self, s):
         pid = getattr(s, "ProcessId", 0) or 0
@@ -969,11 +1104,65 @@ class AudioMixerCache:
                 proc_name = _parse_exe_from_identifier(ident)
 
         if is_sys:
-            return "__system_sounds__", "System Sounds", ""
+            return "__system_sounds__", "System Sounds", "", 0
         if proc_name:
-            return proc_name.lower(), _friendly_app_name(proc_name), exe_path
+            return proc_name.lower(), _friendly_app_name(proc_name), exe_path, pid
         label = disp if disp and not disp.startswith("@") else f"App ({pid})"
-        return f"pid_{pid}", label, exe_path
+        return f"pid_{pid}", label, exe_path, pid
+
+    def _available_modes(self):
+        has_spk = bool(self.device_ids.get("speaker"))
+        has_hp = bool(self.device_ids.get("headphone"))
+        return has_spk, has_hp
+
+    def _effective_route(self, app_key):
+        if app_key == "__system_sounds__":
+            return self.active_mode
+        override = self._app_route_override.get(app_key)
+        if override is None:
+            return self.active_mode
+        if override == "muted":
+            return "muted"
+        has_spk, has_hp = self._available_modes()
+        if override == "headphone" and not has_hp:
+            return "speaker" if has_spk else self.active_mode
+        if override == "speaker" and not has_spk:
+            return "headphone" if has_hp else self.active_mode
+        return override
+
+    def _next_cycle_state(self, app_key):
+        if app_key == "__system_sounds__":
+            return "muted"
+        cur = self._effective_route(app_key)
+        has_spk, has_hp = self._available_modes()
+
+        # Single-device connected: skip disconnected device, toggle directly between active device <-> muted!
+        if has_spk and not has_hp:
+            return "muted" if cur != "muted" else "speaker"
+        if has_hp and not has_spk:
+            return "muted" if cur != "muted" else "headphone"
+        if not has_spk and not has_hp:
+            return "muted" if cur != "muted" else self.active_mode
+
+        # Both Speaker & Headphone connected: full 3-state cycle (origin -> other -> muted -> origin)
+        origin = self._cycle_origin.get(app_key, self.active_mode)
+        other = "headphone" if origin == "speaker" else "speaker"
+        if cur == origin:
+            return other
+        if cur == other:
+            return "muted"
+        return origin
+
+    def _apply_route_to_pids(self, app_key, target_mode):
+        dev_id = self.device_ids.get(target_mode)
+        if not dev_id:
+            return
+        pids = self.app_pids.get(app_key, set())
+        pending_pids = [p for p in pids if p > 0 and self._applied_pid_route.get(p) != dev_id]
+        if pending_pids:
+            if _set_app_persisted_endpoint(pending_pids, dev_id):
+                for p in pending_pids:
+                    self._applied_pid_route[p] = dev_id
 
     def refresh(self):
         master_pct, master_muted = 100, False
@@ -987,86 +1176,48 @@ class AudioMixerCache:
             self.master_ep = None
             self.device_name = _get_default_device_label()
 
-        # Determine active device profile ('speaker' or 'headphone')
-        dev_lower = (self.device_name or "").lower()
-        mode = (
-            "headphone"
-            if any(kw in dev_lower for kw in ("headphone", "headset", "earphone", "earbud"))
-            else "speaker"
-        )
+        mode = self._classify_device_name(self.device_name)
         self.active_mode = mode
-        mode_desired = self._desired_state[mode]
 
-        grouped = {}
-        active_dev_handles = {}
-        default_sessions, other_sessions = self._enumerate_render_sessions()
+        sessions_by_mode = self._enumerate_render_sessions()
+        handles_by_app = {}   # key -> {"speaker": [sav], "headphone": [sav]}
+        pids_by_app = {}      # key -> set(pid)
+        meta_by_app = {}      # key -> {"label", "exe_path"}
+        vol_by_app_mode = {}  # (key, dmode) -> (vol, muted)
 
-        # 1. Process sessions on the CURRENT active device ONLY (independent volume!)
-        for s in default_sessions:
-            try:
-                key, label, exe_path = self._extract_session_meta(s)
-                sav = s.SimpleAudioVolume
-                vol = int(round(sav.GetMasterVolume() * 100))
-                muted = bool(sav.GetMute())
+        # 1. Collect all sessions from BOTH Speaker & Headphone endpoints
+        for dmode in ("speaker", "headphone"):
+            for s in sessions_by_mode[dmode]:
+                try:
+                    key, label, exe_path, pid = self._extract_session_meta(s)
+                    sav = s.SimpleAudioVolume
+                    vol = max(0, min(100, int(round(sav.GetMasterVolume() * 100))))
+                    muted = bool(sav.GetMute())
 
-                # Apply pending preset ONLY if user set it for THIS device while session didn't exist yet
-                if key in mode_desired and key != "__system_sounds__" and mode_desired[key].get("pending"):
-                    des = mode_desired[key]
-                    try:
-                        sav.SetMasterVolume(des["volume"] / 100.0, None)
-                        vol = des["volume"]
-                        sav.SetMute(1 if des["muted"] else 0, None)
-                        muted = des["muted"]
-                        des["pending"] = False
-                    except Exception:
-                        pass
+                    if key not in meta_by_app:
+                        meta_by_app[key] = {"label": label, "exe_path": exe_path}
+                    elif not meta_by_app[key]["exe_path"] and exe_path:
+                        meta_by_app[key]["exe_path"] = exe_path
 
-                if key not in grouped:
-                    grouped[key] = {
-                        "key": key,
-                        "label": label,
-                        "exe_path": exe_path,
-                        "volume": max(0, min(100, vol)),
-                        "muted": muted,
-                    }
-                    active_dev_handles[key] = [sav]
-                else:
-                    if not grouped[key]["exe_path"] and exe_path:
-                        grouped[key]["exe_path"] = exe_path
-                    active_dev_handles[key].append(sav)
-            except Exception:
-                continue
-
-        # 2. Discover portable/other apps that have sessions on the OTHER device (show with THIS device's independent preset!)
-        for s in other_sessions:
-            try:
-                key, label, exe_path = self._extract_session_meta(s)
-                if key == "__system_sounds__" or key in grouped:
-                    if key in grouped and not grouped[key]["exe_path"] and exe_path:
-                        grouped[key]["exe_path"] = exe_path
+                    handles_by_app.setdefault(key, {"speaker": [], "headphone": []})[dmode].append(sav)
+                    if pid > 0:
+                        pids_by_app.setdefault(key, set()).add(pid)
+                    if (key, dmode) not in vol_by_app_mode:
+                        vol_by_app_mode[(key, dmode)] = (vol, muted)
+                except Exception:
                     continue
-                des = mode_desired.get(key, {"volume": 100, "muted": False})
-                grouped[key] = {
-                    "key": key,
-                    "label": label,
-                    "exe_path": exe_path,
-                    "volume": des["volume"],
-                    "muted": des["muted"],
-                }
-                active_dev_handles.setdefault(key, [])
-            except Exception:
-                continue
 
-        # 3. Also detect open browsers & media players immediately (using THIS device's independent preset!)
+        # 2. Collect PIDs for open known media apps AND any already-discovered apps (multi-process browsers!)
+        known_keys = set(meta_by_app.keys()) | _KNOWN_MEDIA_APPS
         try:
             for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
                 try:
                     info = proc.info
                     pname = (info.get("name") or "").lower()
-                    if pname not in _KNOWN_MEDIA_APPS:
+                    if pname not in known_keys:
                         continue
                     pid = info.get("pid") or 0
-                    if pname == "msedge.exe" and pname not in grouped:
+                    if pname == "msedge.exe" and pname not in meta_by_app:
                         cmdline = " ".join(info.get("cmdline") or []).lower()
                         if "--no-startup-window" in cmdline:
                             continue
@@ -1074,26 +1225,131 @@ class AudioMixerCache:
                     if not exe_path and pid:
                         exe_path = _get_exe_path_from_pid(pid)
 
-                    if pname in grouped:
-                        if not grouped[pname]["exe_path"] and exe_path:
-                            grouped[pname]["exe_path"] = exe_path
-                    else:
-                        des = mode_desired.get(pname, {"volume": 100, "muted": False})
-                        grouped[pname] = {
-                            "key": pname,
-                            "label": _friendly_app_name(pname),
-                            "exe_path": exe_path,
-                            "volume": des["volume"],
-                            "muted": des["muted"],
-                        }
-                        active_dev_handles.setdefault(pname, [])
+                    if pid > 0:
+                        pids_by_app.setdefault(pname, set()).add(pid)
+                    if pname in meta_by_app:
+                        if not meta_by_app[pname]["exe_path"] and exe_path:
+                            meta_by_app[pname]["exe_path"] = exe_path
+                    elif pname in _KNOWN_MEDIA_APPS:
+                        meta_by_app[pname] = {"label": _friendly_app_name(pname), "exe_path": exe_path}
+                        handles_by_app.setdefault(pname, {"speaker": [], "headphone": []})
                 except Exception:
                     continue
         except Exception:
             pass
 
+        self.app_handles = handles_by_app
+        self.app_pids = pids_by_app
+
+        # 3. Build unified app list respecting sticky per-app routes & mute overrides
+        apps = []
+        active_dev_handles = {}
+
+        for key, meta in meta_by_app.items():
+            hmap = handles_by_app.get(key, {"speaker": [], "headphone": []})
+            override = self._app_route_override.get(key) if key != "__system_sounds__" else None
+
+            if key == "__system_sounds__":
+                # System sounds follow active device; simple mute/unmute
+                eff_handles = hmap.get(mode, [])
+                active_dev_handles[key] = eff_handles
+                vol, muted = vol_by_app_mode.get((key, mode), (100, False))
+                display_vol = 0 if muted else vol
+                apps.append({
+                    "key": key,
+                    "label": meta["label"],
+                    "exe_path": meta["exe_path"],
+                    "volume": display_vol,
+                    "raw_volume": vol,
+                    "muted": muted,
+                    "route": "muted" if muted else mode,
+                    "pinned": False,
+                    "next_route": mode if muted else "muted",
+                })
+                continue
+
+            if override == "muted":
+                # Enforce mute on BOTH Speaker & Headphone sessions
+                all_h = hmap["speaker"] + hmap["headphone"]
+                for sav in all_h:
+                    try:
+                        if not sav.GetMute():
+                            sav.SetMute(1, None)
+                    except Exception:
+                        pass
+                active_dev_handles[key] = all_h
+                apps.append({
+                    "key": key,
+                    "label": meta["label"],
+                    "exe_path": meta["exe_path"],
+                    "volume": 0,
+                    "raw_volume": self._pre_mute_state.get(key, {}).get("volume", 100),
+                    "muted": True,
+                    "route": "muted",
+                    "pinned": True,
+                    "next_route": self._next_cycle_state(key),
+                })
+                continue
+
+            # Target device is either user-pinned override (if still connected) or current system default
+            has_spk, has_hp = self._available_modes()
+            if override == "headphone" and not has_hp:
+                override = None
+            elif override == "speaker" and not has_spk:
+                override = None
+            target_mode = override if override in ("speaker", "headphone") else mode
+            if override in ("speaker", "headphone"):
+                # Keep newly spawned child PIDs routed to the user's pinned device
+                self._apply_route_to_pids(key, target_mode)
+
+            eff_handles = hmap.get(target_mode, [])
+            active_dev_handles[key] = eff_handles
+
+            mode_desired = self._desired_state[target_mode]
+            if (key, target_mode) in vol_by_app_mode:
+                vol, muted = vol_by_app_mode[(key, target_mode)]
+                if key in mode_desired and mode_desired[key].get("pending"):
+                    des = mode_desired[key]
+                    for sav in eff_handles:
+                        try:
+                            sav.SetMasterVolume(des["volume"] / 100.0, None)
+                            sav.SetMute(1 if des["muted"] else 0, None)
+                        except Exception:
+                            pass
+                    vol = des["volume"]
+                    muted = des["muted"]
+                    des["pending"] = False
+            else:
+                des = mode_desired.get(key)
+                if des:
+                    vol, muted = des["volume"], des["muted"]
+                else:
+                    other_m = "headphone" if target_mode == "speaker" else "speaker"
+                    vol, muted = vol_by_app_mode.get((key, other_m), (100, False))
+
+            # If user explicitly pinned to speaker/headphone (not muted), ensure unmuted
+            if override in ("speaker", "headphone") and muted:
+                for sav in eff_handles:
+                    try:
+                        sav.SetMute(0, None)
+                    except Exception:
+                        pass
+                muted = False
+
+            display_vol = 0 if muted else vol
+            apps.append({
+                "key": key,
+                "label": meta["label"],
+                "exe_path": meta["exe_path"],
+                "volume": display_vol,
+                "raw_volume": vol,
+                "muted": muted,
+                "route": "muted" if muted else target_mode,
+                "pinned": override is not None,
+                "next_route": self._next_cycle_state(key),
+            })
+
         self.app_volumes = active_dev_handles
-        apps = list(grouped.values())
         apps.sort(key=lambda x: (x["key"] == "__system_sounds__", x["label"].lower()))
         return max(0, min(100, master_pct)), master_muted, self.device_name, apps
 
@@ -1122,12 +1378,32 @@ class AudioMixerCache:
     def set_app_volume(self, app_key, percent):
         pct = max(0, min(100, int(percent)))
         scalar = pct / 100.0
-        handles = self.app_volumes.get(app_key, [])
-        mode_desired = self._desired_state[self.active_mode]
+
+        # If user drags slider > 0 on a muted app, smoothly unmute it back to its device
+        if app_key != "__system_sounds__" and self._app_route_override.get(app_key) == "muted" and pct > 0:
+            prev = self._pre_mute_state.get(app_key, {})
+            restore_route = prev.get("route", self._cycle_origin.get(app_key, self.active_mode))
+            self._app_route_override[app_key] = restore_route
+            hmap = self.app_handles.get(app_key, {"speaker": [], "headphone": []})
+            for sav in hmap["speaker"] + hmap["headphone"]:
+                try:
+                    sav.SetMute(0, None)
+                except Exception:
+                    pass
+            self._apply_route_to_pids(app_key, restore_route)
+
+        eff = self._effective_route(app_key)
+        target_mode = eff if eff in ("speaker", "headphone") else self.active_mode
+        hmap = self.app_handles.get(app_key, {"speaker": [], "headphone": []})
+        handles = hmap.get(target_mode, []) or self.app_volumes.get(app_key, [])
+
+        mode_desired = self._desired_state[target_mode]
         cur = mode_desired.get(app_key, {"volume": pct, "muted": False, "pending": False})
         cur["volume"] = pct
+        cur["muted"] = False if pct > 0 else cur.get("muted", False)
         cur["pending"] = len(handles) == 0
         mode_desired[app_key] = cur
+
         for sav in handles:
             try:
                 sav.SetMasterVolume(scalar, None)
@@ -1136,8 +1412,13 @@ class AudioMixerCache:
 
     def set_app_mute(self, app_key, muted):
         flag = 1 if muted else 0
-        handles = self.app_volumes.get(app_key, [])
-        mode_desired = self._desired_state[self.active_mode]
+        hmap = self.app_handles.get(app_key, {"speaker": [], "headphone": []})
+        handles = (hmap["speaker"] + hmap["headphone"]) if muted else (
+            hmap.get(self._effective_route(app_key), []) or self.app_volumes.get(app_key, [])
+        )
+        eff = self._effective_route(app_key)
+        target_mode = eff if eff in ("speaker", "headphone") else self.active_mode
+        mode_desired = self._desired_state[target_mode]
         cur = mode_desired.get(app_key, {"volume": 100, "muted": bool(muted), "pending": False})
         cur["muted"] = bool(muted)
         cur["pending"] = len(handles) == 0
@@ -1147,6 +1428,150 @@ class AudioMixerCache:
                 sav.SetMute(flag, None)
             except Exception:
                 pass
+
+    def cycle_app_output(self, app_key, current_vol=100, current_muted=False):
+        """
+        3-state sticky per-app output cycle:
+          - If System Sounds: simple mute/unmute toggle restoring previous volume.
+          - If normal app:
+              Default (e.g. Speaker) -> Click 1: Headphone (pinned)
+              -> Click 2: Muted/Cross (both devices 0% & muted, saves previous volume)
+              -> Click 3: Back to Speaker (pinned, unmuted, restores previous volume)
+            (And symmetrically Headphone -> Speaker -> Muted -> Headphone when started on Headphone.)
+        Returns dict: {route, pinned, muted, volume, next_route}.
+        """
+        hmap = self.app_handles.get(app_key, {"speaker": [], "headphone": []})
+
+        if app_key == "__system_sounds__":
+            new_muted = not current_muted
+            if new_muted:
+                if current_vol > 0:
+                    self._pre_mute_state[app_key] = {"route": self.active_mode, "volume": current_vol}
+                self.set_app_mute(app_key, True)
+                return {
+                    "route": "muted",
+                    "pinned": False,
+                    "muted": True,
+                    "volume": 0,
+                    "next_route": self.active_mode,
+                }
+            else:
+                restore_vol = self._pre_mute_state.get(app_key, {}).get("volume", 100)
+                self.set_app_mute(app_key, False)
+                self.set_app_volume(app_key, restore_vol)
+                return {
+                    "route": self.active_mode,
+                    "pinned": False,
+                    "muted": False,
+                    "volume": restore_vol,
+                    "next_route": "muted",
+                }
+
+        # Remember which device this app started on before first click
+        has_spk, has_hp = self._available_modes()
+        both_connected = has_spk and has_hp
+        if app_key not in self._cycle_origin:
+            self._cycle_origin[app_key] = self.active_mode
+
+        cur_route = self._effective_route(app_key)
+        next_state = self._next_cycle_state(app_key)
+
+        if next_state == "muted":
+            # Save current non-zero volume so next click restores it cleanly
+            save_vol = current_vol if current_vol > 0 else self._pre_mute_state.get(app_key, {}).get("volume", 100)
+            self._pre_mute_state[app_key] = {"route": cur_route, "volume": save_vol}
+            self._app_route_override[app_key] = "muted"
+
+            # Mute BOTH Speaker & Headphone sessions immediately
+            for sav in hmap["speaker"] + hmap["headphone"]:
+                try:
+                    sav.SetMute(1, None)
+                except Exception:
+                    pass
+            for m in ("speaker", "headphone"):
+                cur_d = self._desired_state[m].get(app_key, {"volume": save_vol, "muted": True, "pending": False})
+                cur_d["muted"] = True
+                cur_d["pending"] = len(hmap[m]) == 0
+                self._desired_state[m][app_key] = cur_d
+
+            return {
+                "route": "muted",
+                "pinned": True,
+                "muted": True,
+                "volume": 0,
+                "next_route": self._next_cycle_state(app_key),
+            }
+
+        # Switching to "speaker" or "headphone"
+        was_muted = cur_route == "muted"
+        restore_vol = (
+            self._pre_mute_state.get(app_key, {}).get("volume", 100)
+            if was_muted
+            else (current_vol if current_vol > 0 else 100)
+        )
+        if both_connected:
+            self._app_route_override[app_key] = next_state
+        else:
+            # Single connected device: unmute cleanly back to the active device
+            self._app_route_override.pop(app_key, None)
+
+        # Route all PIDs of this app to target device (Windows 11 native per-app routing)
+        dev_id = self.device_ids.get(next_state)
+        pids = self.app_pids.get(app_key, set())
+        if dev_id and pids:
+            _set_app_persisted_endpoint(pids, dev_id)
+            for p in pids:
+                self._applied_pid_route[p] = dev_id
+
+        # Unmute & apply volume to target device (and mark pending in case session moves moments later)
+        target_handles = hmap.get(next_state, [])
+        self._desired_state[next_state][app_key] = {
+            "volume": restore_vol,
+            "muted": False,
+            "pending": True,
+        }
+        for sav in hmap["speaker"] + hmap["headphone"]:
+            try:
+                sav.SetMute(0, None)
+            except Exception:
+                pass
+        for sav in target_handles:
+            try:
+                sav.SetMasterVolume(restore_vol / 100.0, None)
+                sav.SetMute(0, None)
+            except Exception:
+                pass
+
+        return {
+            "route": next_state,
+            "pinned": True,
+            "muted": False,
+            "volume": restore_vol,
+            "next_route": self._next_cycle_state(app_key),
+        }
+
+    def reset_all_apps(self):
+        """Reset all apps to 100%, unmuted, and clear per-app device overrides back to system default."""
+        all_pids = set()
+        for pids in self.app_pids.values():
+            all_pids.update(pids)
+        if all_pids:
+            _set_app_persisted_endpoint(all_pids, None)
+
+        self._app_route_override.clear()
+        self._cycle_origin.clear()
+        self._pre_mute_state.clear()
+        self._applied_pid_route.clear()
+
+        for key, hmap in self.app_handles.items():
+            for sav in hmap["speaker"] + hmap["headphone"]:
+                try:
+                    sav.SetMute(0, None)
+                    sav.SetMasterVolume(1.0, None)
+                except Exception:
+                    pass
+            for m in ("speaker", "headphone"):
+                self._desired_state[m][key] = {"volume": 100, "muted": False, "pending": False}
 
 
 # =====================================================
@@ -1190,6 +1615,59 @@ def _load_tray_icon(filename, kind):
     return _draw_vector_icon(kind, size=64, color=(255, 255, 255, 255))
 
 
+def _load_mixer_icon(filename, fallback_kind, size=22, fallback_color=(255, 255, 255, 255)):
+    path = _get_resource_path(filename)
+    if path:
+        try:
+            with Image.open(path) as img:
+                return img.convert("RGBA").resize((size, size), Image.LANCZOS)
+        except Exception:
+            pass
+    return _draw_vector_icon(fallback_kind, size=size, color=fallback_color)
+
+
+_app_icon_photo_ref = None
+
+
+def _apply_window_icon(win):
+    global _app_icon_photo_ref
+    try:
+        ico = _get_resource_path("app.ico")
+        if not ico:
+            return
+        try:
+            win.iconbitmap(default=ico)
+        except Exception:
+            try:
+                win.iconbitmap(ico)
+            except Exception:
+                pass
+        try:
+            if _app_icon_photo_ref is None:
+                with Image.open(ico) as im:
+                    _app_icon_photo_ref = ImageTk.PhotoImage(im.convert("RGBA").resize((64, 64), Image.LANCZOS), master=win)
+            win.iconphoto(True, _app_icon_photo_ref)
+        except Exception:
+            pass
+        # Also force Win32 WM_SETICON (BIG + SMALL) on both window & outer frame HWND
+        try:
+            win.update_idletasks()
+            hwnd = win.winfo_id()
+            parent = _user32.GetParent(hwnd)
+            targets = [h for h in (hwnd, parent) if h]
+            hicon_big = _user32.LoadImageW(None, ico, 1, 32, 32, 0x0010)
+            hicon_sm = _user32.LoadImageW(None, ico, 1, 16, 16, 0x0010)
+            for h in targets:
+                if hicon_big:
+                    _user32.SendMessageW(h, 0x0080, 1, hicon_big)
+                if hicon_sm:
+                    _user32.SendMessageW(h, 0x0080, 0, hicon_sm)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 SPEAKER_IMG = _load_tray_icon("speaker.png", "speaker")
 HEADPHONE_IMG = _load_tray_icon("headphone.png", "headphone")
 
@@ -1216,7 +1694,7 @@ def _get_cached_device(mode, force_refresh=False):
 
 
 def _apply_instant_visuals(mode, dev_name=None):
-    tooltip = "AudioFlip v3 — Headphones" if mode == "headphone" else "AudioFlip v3 — Speakers"
+    tooltip = "AudioFlip v3.1 — Headphones" if mode == "headphone" else "AudioFlip v3.1 — Speakers"
     icon_img = HEADPHONE_IMG if mode == "headphone" else SPEAKER_IMG
 
     if tray_icon is not None:
@@ -1241,7 +1719,7 @@ def _do_switch_worker(target_mode):
             missing = "Headphones" if target_mode == "headphone" else "Speakers"
             if tray_icon is not None:
                 try:
-                    tray_icon.notify(f"{missing} device is not connected.", "AudioFlip v3")
+                    tray_icon.notify(f"{missing} device is not connected.", "AudioFlip v3.1")
                 except Exception:
                     pass
             return
@@ -1588,7 +2066,8 @@ class AudioFlipFlyout:
             return
 
         self.win = tk.Toplevel(self.master)
-        self.win.title("AudioFlip v3")
+        self.win.title("AudioFlip v3.1")
+        _apply_window_icon(self.win)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self._position_bottom_right()
@@ -1621,7 +2100,11 @@ class AudioFlipFlyout:
         self._ph_dev_spk = self._keep(_draw_vector_icon("speaker_box", 18, ico_fg))
         self._ph_dev_hp = self._keep(_draw_vector_icon("headphone", 18, ico_fg))
         self._ph_sliders = self._keep(_draw_vector_icon("sliders", 16, ico_fg))
+        ico_accent = (34, 211, 238, 255) if t["is_dark"] else (8, 145, 178, 255)
         self._ph_vol_on = self._keep(_draw_vector_icon("speaker", 16, ico_fg))
+        self._ph_vol_spk_pinned = self._keep(_draw_vector_icon("speaker", 16, ico_accent))
+        self._ph_vol_hp = self._keep(_draw_vector_icon("headphone", 16, ico_fg))
+        self._ph_vol_hp_pinned = self._keep(_draw_vector_icon("headphone", 16, ico_accent))
         self._ph_vol_mute = self._keep(_draw_vector_icon("speaker_mute", 16, t["mute_red"]))
         self._ph_system = self._keep(_draw_vector_icon("system", 20))
         self._ph_refresh_sm = self._keep(_draw_vector_icon("refresh", 13, ico_fg))
@@ -1646,7 +2129,7 @@ class AudioFlipFlyout:
             fill=t["text"], font=("Segoe UI Semibold", 16),
         )
         self.root_canvas.create_text(
-            76, 56, text="Smart Audio Control   •   v3", anchor="w",
+            76, 56, text="Smart Audio Control   •   v3.1", anchor="w",
             fill=t["text_sec"], font=("Segoe UI", 9),
         )
 
@@ -1967,30 +2450,65 @@ class AudioFlipFlyout:
         self.master_slider.set_muted(self._master_muted)
         self.master_mute_btn.config(image=self._ph_vol_mute if self._master_muted else self._ph_vol_on)
 
+    def _get_app_btn_icon(self, route, pinned=False):
+        if route == "muted":
+            return self._ph_vol_mute
+        if route == "headphone":
+            return self._ph_vol_hp_pinned if pinned else self._ph_vol_hp
+        return self._ph_vol_spk_pinned if pinned else self._ph_vol_on
+
+    @staticmethod
+    def _get_app_btn_tooltip(route, next_route, is_sys=False):
+        names = {"speaker": "Speakers", "headphone": "Headphones", "muted": "Mute (0%)"}
+        if is_sys:
+            return "Muted (0%) — Click to Unmute" if route == "muted" else "Click to Mute"
+        cur_name = names.get(route, "Speakers")
+        nxt_name = names.get(next_route, "Headphones")
+        return f"{cur_name} — Click for {nxt_name}"
+
     def _on_app_change(self, app_key, pct):
         row = self._app_rows.get(app_key)
-        if row:
-            row["card"].itemconfig(row["pct_id"], text=f"{pct}%")
         self.cache.set_app_volume(app_key, pct)
+        if row:
+            row["volume"] = pct
+            if row["muted"] and pct > 0:
+                eff = self.cache._effective_route(app_key)
+                row["muted"] = False
+                row["route"] = eff
+                row["slider"].set_muted(False)
+                row["mute_btn"].config(image=self._get_app_btn_icon(eff, row.get("pinned", False)))
+            row["card"].itemconfig(row["pct_id"], text=f"{pct}%")
 
-    def _toggle_app_mute(self, app_key):
+    def _cycle_app_output(self, app_key):
         row = self._app_rows.get(app_key)
         if not row:
             return
-        new_muted = not row["muted"]
-        row["muted"] = new_muted
-        self.cache.set_app_mute(app_key, new_muted)
-        row["slider"].set_muted(new_muted)
-        row["mute_btn"].config(image=self._ph_vol_mute if new_muted else self._ph_vol_on)
+        cur_vol = row.get("volume", 100)
+        cur_muted = row.get("muted", False)
+        res = self.cache.cycle_app_output(app_key, current_vol=cur_vol, current_muted=cur_muted)
+        row["muted"] = res["muted"]
+        row["route"] = res["route"]
+        row["pinned"] = res["pinned"]
+        row["next_route"] = res["next_route"]
+        row["volume"] = res["volume"]
+        row["slider"].set(res["volume"], muted=res["muted"])
+        row["card"].itemconfig(row["pct_id"], text=f"{res['volume']}%")
+        row["mute_btn"].config(image=self._get_app_btn_icon(res["route"], res["pinned"]))
+        self._hide_tooltip()
 
     def _reset_all_apps(self):
+        self.cache.reset_all_apps()
+        mode = self.cache.active_mode
+        other = "headphone" if mode == "speaker" else "speaker"
         for app_key, row in self._app_rows.items():
-            self.cache.set_app_volume(app_key, 100)
-            self.cache.set_app_mute(app_key, False)
             row["muted"] = False
+            row["route"] = mode
+            row["pinned"] = False
+            row["next_route"] = "muted" if app_key == "__system_sounds__" else other
+            row["volume"] = 100
             row["slider"].set(100, muted=False)
             row["card"].itemconfig(row["pct_id"], text="100%")
-            row["mute_btn"].config(image=self._ph_vol_on)
+            row["mute_btn"].config(image=self._get_app_btn_icon(mode, False))
 
     def _get_app_tk_icon(self, app):
         key = app["key"]
@@ -2072,11 +2590,14 @@ class AudioFlipFlyout:
             )
             card.tag_bind(ico_id, "<Leave>", lambda e: self._hide_tooltip())
 
-            # Mute button
+            # 3-State Output & Mute button (Speakers -> Headphones -> Muted 0%)
+            route = app.get("route", "muted" if app["muted"] else self.cache.active_mode)
+            pinned = app.get("pinned", False)
+            next_route = app.get("next_route", "headphone")
             mute_btn = tk.Button(
                 card,
-                image=self._ph_vol_mute if app["muted"] else self._ph_vol_on,
-                command=lambda k=key: self._toggle_app_mute(k),
+                image=self._get_app_btn_icon(route, pinned),
+                command=lambda k=key: self._cycle_app_output(k),
                 bg=row_bg,
                 activebackground=t["btn_hover"],
                 relief="flat",
@@ -2085,6 +2606,21 @@ class AudioFlipFlyout:
                 width=24,
                 height=24,
             )
+            mute_btn.bind(
+                "<Enter>",
+                lambda e, k=key: self._show_tooltip(
+                    self._get_app_btn_tooltip(
+                        self._app_rows[k]["route"],
+                        self._app_rows[k]["next_route"],
+                        is_sys=(k == "__system_sounds__"),
+                    ),
+                    e.x_root,
+                    e.y_root,
+                )
+                if k in self._app_rows
+                else None,
+            )
+            mute_btn.bind("<Leave>", lambda e: self._hide_tooltip())
             card.create_window(50, cy, anchor="w", window=mute_btn)
 
             # Glowing Cyan Pill Slider
@@ -2120,6 +2656,10 @@ class AudioFlipFlyout:
                 "mute_btn": mute_btn,
                 "slider": slider,
                 "muted": app["muted"],
+                "route": route,
+                "pinned": pinned,
+                "next_route": next_route,
+                "volume": app["volume"],
             }
 
     def refresh_now(self):
@@ -2150,9 +2690,15 @@ class AudioFlipFlyout:
                 row = self._app_rows.get(key)
                 if not row:
                     continue
+                route = app.get("route", "muted" if app["muted"] else mode)
+                pinned = app.get("pinned", False)
                 row["muted"] = app["muted"]
-                row["mute_btn"].config(image=self._ph_vol_mute if app["muted"] else self._ph_vol_on)
+                row["route"] = route
+                row["pinned"] = pinned
+                row["next_route"] = app.get("next_route", "headphone")
+                row["mute_btn"].config(image=self._get_app_btn_icon(route, pinned))
                 if self._dragging_key != key:
+                    row["volume"] = app["volume"]
                     row["slider"].set(app["volume"], muted=app["muted"])
                     row["card"].itemconfig(row["pct_id"], text=f"{app['volume']}%")
 
@@ -2220,7 +2766,8 @@ class HotkeySettingsDialog:
 
         t = flyout_ui.theme
         self.win = tk.Toplevel(self.master)
-        self.win.title("AudioFlip v3 — Hotkey Settings")
+        self.win.title("AudioFlip v3.1 — Hotkey Settings")
+        _apply_window_icon(self.win)
         self.win.geometry("370x270")
         self.win.resizable(False, False)
         self.win.attributes("-topmost", True)
@@ -2500,7 +3047,7 @@ def _adjust_master_volume_step(delta_pct):
             if tray_icon is not None:
                 mode_lbl = "Headphones" if current_mode == "headphone" else "Speakers"
                 try:
-                    tray_icon.title = f"AudioFlip v3 — {mode_lbl} ({new_pct}%)"
+                    tray_icon.title = f"AudioFlip v3.1 — {mode_lbl} ({new_pct}%)"
                 except Exception:
                     pass
             if flyout_ui is not None and flyout_ui.is_visible():
@@ -2666,6 +3213,7 @@ def toggle_startup(icon=None, item=None):
 # =====================================================
 
 root = tk.Tk()
+_apply_window_icon(root)
 root.withdraw()
 
 flyout_ui = AudioFlipFlyout(root)
@@ -2704,7 +3252,7 @@ menu = pystray.Menu(
 tray_icon = pystray.Icon(
     "AudioFlip",
     HEADPHONE_IMG if current_mode == "headphone" else SPEAKER_IMG,
-    "AudioFlip v3 — Headphones" if current_mode == "headphone" else "AudioFlip v3 — Speakers",
+    "AudioFlip v3.1 — Headphones" if current_mode == "headphone" else "AudioFlip v3.1 — Speakers",
     menu,
 )
 

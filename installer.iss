@@ -1,6 +1,6 @@
-; AudioFlip v3 - Lightweight Single-File Windows Installer (Inno Setup 6)
-#define MyAppName "AudioFlip v3"
-#define MyAppVersion "3.0.0"
+; AudioFlip v3.1 - Lightweight Single-File Windows Installer (Inno Setup 6)
+#define MyAppName "AudioFlip v3.1"
+#define MyAppVersion "3.1.0"
 #define MyAppPublisher "Mamun"
 #define MyAppExeName "AudioFlip.exe"
 
@@ -16,13 +16,14 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 LicenseFile=LICENSE
 OutputDir=installer_output
-OutputBaseFilename=AudioFlip_v3_Setup
+OutputBaseFilename=AudioFlip_v3.1_Setup
 SetupIconFile=dist\icon\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
