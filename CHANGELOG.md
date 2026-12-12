@@ -2,6 +2,16 @@
 
 All notable changes to AudioFlip will be documented in this file.
 
+## [3.1.0] - 2026-12-13
+
+### Added
+- Native Windows 11 per-app audio output routing: send any single app to Headphones while the system stays on Speakers, or vice versa.
+- Smart 3-state per-app button (Speaker / Headphone / Mute) with sticky user control and exact previous-volume restore on unmute.
+- Single-device intelligence: auto-skips a disconnected device and toggles directly between the active device and Mute.
+- Multi-process tracking for Chromium browsers, so newly spawned tabs follow the pinned route.
+- Dedicated teal equalizer app icon for the dashboard/settings taskbar.
+- Updated tutorial presentation (`AudioFlip_Tutorial.pdf`).
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

@@ -1,47 +1,43 @@
-# AudioFlip
+# AudioFlip v3.1
 
-**One click to switch between Speakers and Headphones.**
+**AudioFlip** is a lightweight native Windows 11 Smart Audio Control tray utility: instant Speakers/Headphones switching, a glassmorphic dark/light flyout UI, tray wheel volume with OSD, and native Windows 11 per-app audio output routing.
 
-AudioFlip is a lightweight, fast task-tray audio control app for Windows. It lives quietly next to your clock and puts your whole sound setup one click away — no digging through Windows Settings ever again.
+Switch devices in 5ms. Route any app independently. Zero clutter.
 
 ## Tutorial
 
-New here? Start with the step-by-step guide:
+See the [tutorial presentation](AudioFlip_Tutorial.pdf) for a visual walkthrough.
 
-**[AudioFlip Tutorial & Presentation (PDF)](AudioFlip_Tutorial.pdf)** — installation, every feature explained, and a shortcut cheat sheet.
+## What's New in v3.1
+
+- **Per-App Smart Routing** - send any single app (Chrome, Edge, Opera, etc.) to Headphones while the system stays on Speakers, or vice versa, using native Windows 11 `AudioPolicyConfig`
+- **3-State Mixer Button** - every app row cycles Speaker → Headphone → Mute (0% on both) → restore exact previous volume
+- **Sticky User Control** - a pinned app stays on its chosen state even when the main tray toggle flips
+- **Single-Device Intelligence** - if only one device is connected, the missing device is skipped automatically
+- **Multi-Process Tracking** - all PIDs of Chromium browsers are tracked, so new tabs follow the pinned route
+- **Teal Equalizer Icon** - dedicated app icon for the dashboard/settings taskbar
 
 ## Features
 
-- **One-click audio switch** — Left-click the tray icon (or press `Ctrl + Alt + S`) and the output flips instantly between Speakers ↔ Headphones.
-- **Mouse-wheel volume** — Hover over the tray icon and scroll to raise or lower the master volume, with a mini on-screen HUD showing the exact level.
-- **Smart App Volume Mixer** — `Shift + Left Click` (or Right-Click → Option) opens a modern panel with separate volume and mute controls for every app, shown with its real icon — Chrome, Edge, Opera, PotPlayer, System Sounds, and more.
-- **Separate device profiles** — Per-app volumes are saved separately for Speakers and for Headphones. Switch devices and your mix for that device is restored automatically.
-- **Customization** — One-click Dark / White-Gray Light theme switching and a fully customizable switch hotkey.
-- **Auto-startup** — Optionally launch with Windows so AudioFlip is always ready in the tray.
+- **Instant switching** - one-click tray toggle and customizable hotkeys, under 5ms via Core Audio COM
+- **Tray wheel volume** - scroll over the tray icon for master volume with a mini OSD
+- **App Volume Mixer** - real app icons, per-device volume profiles, mute with previous-volume restore, Reset to 100%
+- **Glassmorphic UI** - Abyssal Teal flyout with Dark and Light themes and DWM rounded corners
+- **Auto-startup** - optional start with Windows
 
 ## Installation
 
-1. Download **[AudioFlip_Setup.exe](AudioFlip_Setup.exe)** from this repository.
-2. Run the installer and follow the short wizard (Next → Install → Finish).
-   - If Windows SmartScreen appears, choose **More info → Run anyway**.
-3. AudioFlip starts in the system tray, next to the clock. Pin the icon so it stays visible.
-4. Left-click the icon — or press `Ctrl + Alt + S` — to flip between Speakers and Headphones.
+1. Download **[AudioFlip_v3.1_Setup.exe](https://github.com/almamuni/audioflip/releases/download/v3.1.0/AudioFlip_v3.1_Setup.exe)** from the [latest release](https://github.com/almamuni/audioflip/releases/latest).
+2. Run the installer. It cleanly upgrades older versions and offers optional Desktop shortcut and Windows Startup.
 
-## Shortcut Cheat Sheet
+## Source Code
 
-| Action | What it does |
-| --- | --- |
-| Left Click (tray icon) | Switch Speakers ↔ Headphones |
-| `Ctrl + Alt + S` | Switch output from anywhere (customizable) |
-| Mouse wheel on tray icon | Master volume up / down with mini HUD |
-| `Shift + Left Click` | Open the App Volume Mixer panel |
-| Right-Click → Option | Open mixer and settings |
+The full source code is available in this repository (`audio_switcher_pro.py`, `audio_switcher_pro.spec`, `installer.iss`, `requirements.txt`) and as [AudioFlip_v3.1_SourceCode.zip](AudioFlip_v3.1_SourceCode.zip). See [SKILL.md](SKILL.md) for architecture and build details.
 
 ## Requirements
 
-- Windows 10 or Windows 11
-- Two audio output devices (for example, Speakers + Headphones) for the switching feature
+- Windows 11
 
 ## License
 
-Released under the [MIT License](LICENSE).
+MIT License. See [LICENSE](LICENSE).
